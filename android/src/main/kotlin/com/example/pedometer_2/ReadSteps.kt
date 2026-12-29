@@ -14,12 +14,9 @@ import com.google.android.gms.fitness.LocalRecordingClient
 import com.google.android.gms.fitness.data.LocalDataSet
 import com.google.android.gms.fitness.data.LocalDataType
 import com.google.android.gms.fitness.request.LocalDataReadRequest
+import com.google.android.gms.tasks.Task
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodChannel
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.tasks.await
 import java.time.ZonedDateTime
 import java.util.concurrent.TimeUnit
 
@@ -46,44 +43,40 @@ fun getSteps(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding, startTime
             // Continue with Recording API functions
             // Subscribe to steps data
             .addOnSuccessListener {
+                // Listeners run on the main thread, which must not wait for the read (that caused ANRs).
                 try {
-                    Log.d(TAG, "addOnSuccessListener:")
-                    val deferred = GlobalScope.async { readLocalSteps(startTime, endTime, localRecordingClient) }
-
-                    // Later, when you need the result:
-                    val steps = runBlocking { deferred.await() }
-                    Log.d(TAG, "result: $steps")
-                    result.success(steps)
-                }catch (e: Exception){
+                    readLocalSteps(startTime, endTime, localRecordingClient)
+                            .addOnSuccessListener { steps ->
+                                Log.d(TAG, "result: $steps")
+                                result.success(steps)
+                            }.addOnFailureListener { e ->
+                                Log.d(TAG, "readLocalSteps failed: $e")
+                                result.error("1", "Error getting the step count", e.toString())
+                            }
+                } catch (e: Exception) {
+                    // An invalid time range fails while the request is built.
                     Log.d(TAG, "catch: $e")
-                    result.error("1", "Error getting the step count", e)
+                    result.error("1", "Error getting the step count", e.toString())
                 }
             }.addOnFailureListener { e ->
                 Log.d(TAG, "addOnFailureListener: $e")
-                result.error("3", "Unable to subscribe to the Local Type", e)
+                result.error("3", "Unable to subscribe to the Local Type", e.toString())
             }
 }
 
 @RequiresApi(Build.VERSION_CODES.O)
-suspend fun readLocalSteps(startTime: ZonedDateTime, endTime: ZonedDateTime, localRecordingClient: LocalRecordingClient): Int {
+fun readLocalSteps(startTime: ZonedDateTime, endTime: ZonedDateTime, localRecordingClient: LocalRecordingClient): Task<Int> {
     Log.d(TAG, "readRequest:")
     val readRequest = LocalDataReadRequest.Builder()
             .aggregate(LocalDataType.TYPE_STEP_COUNT_DELTA)
             .bucketByTime(1, TimeUnit.DAYS).setTimeRange(startTime.toEpochSecond(), endTime.toEpochSecond(), TimeUnit.SECONDS).build()
     Log.d(TAG, "readRequest: $readRequest")
 
-    val response = localRecordingClient.readData(readRequest).await()
-    Log.d(TAG, "readLocalSteps: $response")
-    val buckets = response.buckets
-    Log.i(TAG, "buckets-Size: ${buckets.size}")
-
-
-    var steps = 0
-    for (dataSet in buckets.flatMap { it.dataSets }) {
-        steps += aggregatedSteps(dataSet)
+    return localRecordingClient.readData(readRequest).continueWith { task ->
+        val steps = task.result.buckets.flatMap { it.dataSets }.sumOf { aggregatedSteps(it) }
+        Log.d(TAG, "readLocalSteps: $steps")
+        steps
     }
-    Log.d(TAG, "readLocalSteps: $steps")
-    return steps
 }
 
 private fun aggregatedSteps(dataSet: LocalDataSet): Int {
